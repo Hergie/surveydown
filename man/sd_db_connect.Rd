@@ -4,7 +4,12 @@
 \alias{sd_db_connect}
 \title{Connect to database}
 \usage{
-sd_db_connect(env_file = ".env", ignore = FALSE, gssencmode = "auto")
+sd_db_connect(
+  env_file = ".env",
+  ignore = FALSE,
+  gssencmode = "auto",
+  max_size = 5
+)
 }
 \arguments{
 \item{env_file}{Character string. Path to the env file. Defaults to ".env"}
@@ -21,6 +26,11 @@ connection. Defaults to \code{"auto"}. Options are:
 NOTE: If you have verified all connection details are correct but still cannot
 access the database, try setting this to \code{"disable"}.
 }}
+
+\item{max_size}{Integer. Maximum number of connections the pool may open
+(\code{pool::dbPool(maxSize = )}). Defaults to \code{5}, which bounds what one app
+process can hold against a managed PostgreSQL connection limit; upstream
+surveydown leaves this at \code{Inf}.}
 }
 \value{
 A list containing the database connection pool (\code{db}) and table name (\code{table}),

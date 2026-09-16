@@ -686,6 +686,7 @@ sd_server <- function(db = NULL) {
         }
 
         # Local data handling
+        saved <- TRUE
         if (ignore_mode) {
             if (file.access('.', 2) == 0) {
                 tryCatch(
@@ -779,11 +780,17 @@ sd_server <- function(db = NULL) {
                 message("Running in a non-writable environment.")
             }
         } else {
-            database_uploading(data_list, db$db, db$table, fields)
+            saved <- database_uploading(data_list, db$db, db$table, fields)
         }
 
-        # Only reset changed fields that were actually processed
-        changed_fields(setdiff(changed_fields(), fields))
+        if (isTRUE(saved)) {
+            # Only reset changed fields that were actually processed
+            changed_fields(setdiff(changed_fields(), fields))
+        } else {
+            # Every attempt failed: keep the fields so the next page turn
+            # (or the session end) writes them together with its own.
+            changed_fields(unique(c(changed_fields(), fields)))
+        }
     }
 
     # 4. Data tracking ----

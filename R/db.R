@@ -784,89 +784,310 @@ sqlInterpolateList <- function(conn, sql, vars = list(), list_vars = list()) {
     DBI::sqlInterpolate(conn, sql, .dots = vars)
 }
 
-database_uploading <- function(data_list, db, table, changed_fields) {
-    if (is.null(db)) {
-        return(warning("Databasing is not in use"))
+# Add the columns in `fields` that `table` does not have yet, as TEXT.
+# `IF NOT EXISTS` makes the statement idempotent, so two processes that
+# discover the same missing column at the same time do not race each other
+# into a duplicate-column error.
+add_missing_columns <- function(conn, table, fields) {
+    existing_cols <- DBI::dbListFields(conn, table)
+    new_fields <- setdiff(fields, existing_cols)
+    for (field in new_fields) {
+        DBI::dbExecute(
+            conn,
+            sprintf(
+                'ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s TEXT',
+                DBI::dbQuoteIdentifier(conn, table),
+                DBI::dbQuoteIdentifier(conn, field)
+            )
+        )
     }
+    c(existing_cols, new_fields)
+}
+
+# One write of the changed fields, on one connection checked out of the pool.
+# Returns TRUE when the row was written and FALSE when there was nothing to
+# write; a database error propagates to the caller after the connection has
+# been flagged for re-validation (see below).
+upload_once <- function(data_list, db, table, changed_fields) {
+    conn <- pool::poolCheckout(db)
+    on.exit(pool::poolReturn(conn), add = TRUE)
     tryCatch(
-        {
-            pool::poolWithTransaction(db, function(conn) {
-                # Get the actual columns in the table
-                existing_cols <- DBI::dbListFields(conn, table)
+        DBI::dbWithTransaction(conn, {
+            existing_cols <- add_missing_columns(conn, table, names(data_list))
 
-                # Check for new fields
-                new_fields <- setdiff(names(data_list), existing_cols)
-                if (length(new_fields) > 0) {
-                    # Add new fields to the table
-                    for (field in new_fields) {
-                        DBI::dbExecute(
-                            conn,
-                            sprintf(
-                                'ALTER TABLE "%s" ADD COLUMN "%s" TEXT',
-                                table,
-                                field
-                            )
-                        )
-                    }
-                    # Update existing_cols
-                    existing_cols <- c(existing_cols, new_fields)
-                }
+            # Filter data_list to only include existing columns and changed fields
+            data_list <- data_list[
+                names(data_list) %in%
+                    c(
+                        "session_id",
+                        intersect(changed_fields, existing_cols)
+                    )
+            ]
 
-                # Filter data_list to only include existing columns and changed fields
-                data_list <- data_list[
-                    names(data_list) %in%
-                        c(
-                            "session_id",
-                            intersect(changed_fields, existing_cols)
-                        )
-                ]
+            # If there's nothing to update (only session_id), return early
+            if (length(data_list) <= 1) {
+                return(FALSE)
+            }
 
-                # If there's nothing to update (only session_id), return early
-                if (length(data_list) <= 1) {
-                    return()
-                }
+            # Ensure session_id is the first column
+            cols <- c("session_id", setdiff(names(data_list), "session_id"))
+            data_list <- data_list[cols]
 
-                # Ensure session_id is the first column
-                cols <- c("session_id", setdiff(names(data_list), "session_id"))
-                data_list <- data_list[cols]
+            # Prepare the placeholders
+            placeholders <- paste0("?", names(data_list))
 
-                # Prepare the placeholders
-                placeholders <- paste0("?", names(data_list))
+            # Prepare the update set
+            update_cols <- setdiff(cols, "session_id")
+            update_set <- paste(
+                sapply(update_cols, function(col) {
+                    sprintf('"%s" = EXCLUDED."%s"', col, col)
+                }),
+                collapse = ", "
+            )
 
-                # Prepare the update set
-                update_cols <- setdiff(cols, "session_id")
-                update_set <- paste(
-                    sapply(update_cols, function(col) {
-                        sprintf('"%s" = EXCLUDED."%s"', col, col)
-                    }),
-                    collapse = ", "
-                )
+            # Prepare the SQL query template
+            query_template <- sprintf(
+                'INSERT INTO "%s" ("%s") VALUES (%s) ON CONFLICT (session_id) DO UPDATE SET %s',
+                table,
+                paste(cols, collapse = '", "'),
+                paste(placeholders, collapse = ", "),
+                update_set
+            )
 
-                # Prepare the SQL query template
-                query_template <- sprintf(
-                    'INSERT INTO "%s" ("%s") VALUES (%s) ON CONFLICT (session_id) DO UPDATE SET %s',
-                    table,
-                    paste(cols, collapse = '", "'),
-                    paste(placeholders, collapse = ", "),
-                    update_set
-                )
+            # Use sqlInterpolateList to safely insert values
+            query <- sqlInterpolateList(
+                conn,
+                query_template,
+                list_vars = data_list
+            )
 
-                # Use sqlInterpolateList to safely insert values
-                query <- sqlInterpolateList(
-                    conn,
-                    query_template,
-                    list_vars = data_list
-                )
-
-                # Execute the query
-                DBI::dbExecute(conn, query)
-            })
-        },
+            # Execute the query
+            DBI::dbExecute(conn, query)
+            TRUE
+        }),
         error = function(e) {
-            warning("Error in database operation: ", e$message)
-            print(e) # Print the full error for debugging
+            # A connection that died under us (the database was restarted)
+            # goes back to the pool and is handed out again until its next
+            # scheduled validation, up to `validationInterval` seconds later.
+            # Clearing the validation stamp makes the next checkout run the
+            # validation query first and replace the connection if it fails.
+            pool_metadata <- attr(conn, "pool_metadata")
+            if (is.environment(pool_metadata)) {
+                pool_metadata$lastValidated <- NULL
+            }
+            stop(e)
         }
     )
+}
+
+# Write the changed fields of one session to the database, retrying on error.
+#
+# Returns TRUE when the write succeeded (or there was nothing to write) and
+# FALSE when every attempt failed. The caller keeps the fields for the next
+# page turn in that case, so a transient database error delays the write
+# instead of losing it. Each failure is logged to stderr with the session id
+# so container logs show which session was affected. The sleeps between
+# attempts block the R process, so `backoff` is kept short.
+database_uploading <- function(
+    data_list,
+    db,
+    table,
+    changed_fields,
+    attempts = 3,
+    backoff = c(0.5, 2)
+) {
+    if (is.null(db)) {
+        warning("Databasing is not in use")
+        return(invisible(FALSE))
+    }
+    session_id <- data_list[["session_id"]]
+    if (is.null(session_id)) {
+        session_id <- "<unknown>"
+    }
+    for (attempt in seq_len(attempts)) {
+        ok <- tryCatch(
+            {
+                upload_once(data_list, db, table, changed_fields)
+                TRUE
+            },
+            error = function(e) {
+                message(sprintf(
+                    "[surveydown %s] database write failed for session %s (attempt %d of %d): %s",
+                    format(Sys.time(), "%Y-%m-%d %H:%M:%S", tz = "UTC"),
+                    session_id,
+                    attempt,
+                    attempts,
+                    conditionMessage(e)
+                ))
+                FALSE
+            }
+        )
+        if (ok) {
+            return(invisible(TRUE))
+        }
+        if (attempt < attempts) {
+            Sys.sleep(backoff[min(attempt, length(backoff))])
+        }
+    }
+    message(sprintf(
+        "[surveydown %s] giving up on session %s after %d attempts; %d field(s) kept for the next page turn",
+        format(Sys.time(), "%Y-%m-%d %H:%M:%S", tz = "UTC"),
+        session_id,
+        attempts,
+        length(setdiff(intersect(changed_fields, names(data_list)), "session_id"))
+    ))
+    invisible(FALSE)
+}
+
+#' Prepare the response table before the survey takes respondents
+#'
+#' Creates the response table if it does not exist, adds every column the
+#' survey will write, and creates the requested indexes, all idempotently.
+#' Run it once when the app process starts, before any respondent arrives,
+#' so that no `ALTER TABLE` happens under load: without it, surveydown adds
+#' each column the first time a session writes it, and column creation takes
+#' an exclusive lock on the table.
+#'
+#' The columns are the ones surveydown writes: its reserved fields
+#' (`session_id`, `time_start`, `time_end`, `current_page`,
+#' `exit_survey_rating`, `browser`, `ip_address`), every question id in
+#' `_survey/questions.yml` with its `time_q_` timestamp, one `time_p_`
+#' timestamp per page in `_survey/pages.rds`, and whatever the app stores
+#' itself through `sd_store_value()`, `sd_reactive()` or its own writes to
+#' `changed_fields` (`extra_columns`). Columns the app writes but does not
+#' list here are still added on first use, as before.
+#'
+#' Several app processes may call this at the same time; a transaction-level
+#' advisory lock on the table name serialises them.
+#'
+#' @param db A list with `db` (a `pool` connection pool) and `table`, as
+#'   returned by [sd_db_connect()]. `NULL` (no database) returns invisibly
+#'   without doing anything.
+#' @param survey_dir Character string. The folder holding `questions.yml` and
+#'   `pages.rds`, written when the survey is rendered. Defaults to `"_survey"`.
+#' @param extra_columns Character vector. Column names the app writes beyond
+#'   the questions and timestamps, for example ids passed to
+#'   `sd_store_value()`. Defaults to none.
+#' @param index_exprs Character vector. Index expressions, one per index, as
+#'   raw SQL, for example `"upper(trim(q_respondent_id))"` or `"q_id"`. Each
+#'   becomes `CREATE INDEX IF NOT EXISTS ... ON <table> (<expr>)` with a name
+#'   derived from the expression. Defaults to none.
+#' @param quiet Logical. `TRUE` suppresses the summary message. Defaults to
+#'   `FALSE`.
+#'
+#' @return Invisibly, a list with `table`, `columns_added` (the column names
+#'   this call created) and `indexes` (the index names it ensured).
+#'
+#' @examples
+#' \dontrun{
+#' db <- sd_db_connect()
+#' sd_db_prepare(
+#'   db,
+#'   extra_columns = c("rand_val", "allocation_sum"),
+#'   index_exprs = "upper(trim(q_respondent_id))"
+#' )
+#' }
+#' @export
+sd_db_prepare <- function(
+    db,
+    survey_dir = "_survey",
+    extra_columns = character(0),
+    index_exprs = character(0),
+    quiet = FALSE
+) {
+    if (is.null(db)) {
+        return(invisible(NULL))
+    }
+    if (!is.list(db) || is.null(db$db) || is.null(db$table)) {
+        stop("`db` must be the list returned by sd_db_connect()")
+    }
+    table <- db$table
+
+    questions_file <- file.path(survey_dir, "questions.yml")
+    pages_file <- file.path(survey_dir, "pages.rds")
+    if (!file.exists(questions_file) || !file.exists(pages_file)) {
+        stop(
+            "Cannot find ", questions_file, " and ", pages_file,
+            "; render the survey first."
+        )
+    }
+    question_ids <- names(yaml::read_yaml(questions_file))
+    page_ids <- vapply(readRDS(pages_file), function(p) p$id, character(1))
+
+    columns <- unique(c(
+        get_reserved_ids(),
+        question_ids,
+        paste0("time_q_", question_ids),
+        paste0("time_p_", page_ids),
+        as.character(extra_columns)
+    ))
+    bad <- columns[!grepl("^[A-Za-z_][A-Za-z0-9_]*$", columns)]
+    if (length(bad) > 0) {
+        stop(
+            "Column names must be plain identifiers: ",
+            paste(bad, collapse = ", ")
+        )
+    }
+
+    index_names <- vapply(
+        as.character(index_exprs),
+        function(expr) {
+            name <- gsub("^_+|_+$", "", gsub("[^a-z0-9]+", "_", tolower(expr)))
+            substr(paste0(table, "_", name, "_idx"), 1, 63)
+        },
+        character(1),
+        USE.NAMES = FALSE
+    )
+
+    added <- pool::poolWithTransaction(db$db, function(conn) {
+        tbl <- DBI::dbQuoteIdentifier(conn, table)
+        # One process at a time per table; the lock is released at commit.
+        DBI::dbExecute(
+            conn,
+            sprintf(
+                "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                DBI::dbQuoteString(conn, paste0("surveydown:", table))
+            )
+        )
+        if (!DBI::dbExistsTable(conn, table)) {
+            DBI::dbExecute(
+                conn,
+                sprintf(
+                    'CREATE TABLE IF NOT EXISTS %s ("session_id" TEXT PRIMARY KEY, "time_start" TEXT, "time_end" TEXT)',
+                    tbl
+                )
+            )
+            DBI::dbExecute(
+                conn,
+                sprintf('ALTER TABLE %s ENABLE ROW LEVEL SECURITY', tbl)
+            )
+        }
+        before <- DBI::dbListFields(conn, table)
+        add_missing_columns(conn, table, columns)
+        for (i in seq_along(index_exprs)) {
+            DBI::dbExecute(
+                conn,
+                sprintf(
+                    "CREATE INDEX IF NOT EXISTS %s ON %s (%s)",
+                    DBI::dbQuoteIdentifier(conn, index_names[i]),
+                    tbl,
+                    index_exprs[i]
+                )
+            )
+        }
+        setdiff(columns, before)
+    })
+
+    if (!quiet) {
+        message(sprintf(
+            'Table "%s" prepared: %d column(s) in place, %d added, %d index(es).',
+            table,
+            length(columns),
+            length(added),
+            length(index_names)
+        ))
+    }
+    invisible(list(table = table, columns_added = added, indexes = index_names))
 }
 
 
