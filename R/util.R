@@ -1456,7 +1456,7 @@ sd_create_messages <- function(language = "en", path = getwd()) {
 }
 
 # Helper function to try database connection with specific gssencmode
-try_db_connection <- function(params, gss_mode) {
+try_db_connection <- function(params, gss_mode, max_size = 5) {
   # Build connection arguments
   conn_args <- list(
     drv = RPostgres::Postgres(),
@@ -1464,7 +1464,8 @@ try_db_connection <- function(params, gss_mode) {
     dbname = params$dbname,
     port = params$port,
     user = params$user,
-    password = params$password
+    password = params$password,
+    maxSize = max_size
   )
 
   # Add gssencmode unless it's explicitly set to NULL

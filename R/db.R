@@ -187,6 +187,10 @@ sd_db_config <- function(
 #'   - `"disable"`: Disables GSSAPI encryption entirely
 #'   NOTE: If you have verified all connection details are correct but still cannot
 #'   access the database, try setting this to `"disable"`.
+#' @param max_size Integer. Maximum number of connections the pool may open
+#'   (`pool::dbPool(maxSize = )`). Defaults to `5`, which bounds what one app
+#'   process can hold against a managed PostgreSQL connection limit; upstream
+#'   surveydown leaves this at `Inf`.
 #'
 #' @return A list containing the database connection pool (`db`) and table name (`table`),
 #'   or `NULL` if ignore is `TRUE` or if connection fails
@@ -209,7 +213,8 @@ sd_db_config <- function(
 sd_db_connect <- function(
     env_file = ".env",
     ignore = FALSE,
-    gssencmode = "auto"
+    gssencmode = "auto",
+    max_size = 5
 ) {
     if (ignore) {
         cli::cli_alert_info(
@@ -258,7 +263,7 @@ sd_db_connect <- function(
     # First attempt with the specified gssencmode
     tryCatch(
         {
-            pool <- try_db_connection(params, gssencmode)
+            pool <- try_db_connection(params, gssencmode, max_size)
             cli::cli_alert_success("Successfully connected to the database.")
             return(list(db = pool, table = params$table))
         },
@@ -271,7 +276,7 @@ sd_db_connect <- function(
 
                 tryCatch(
                     {
-                        pool <- try_db_connection(params, "disable")
+                        pool <- try_db_connection(params, "disable", max_size)
                         cli::cli_alert_success(
                             "Successfully connected to the database with gssencmode='disable'."
                         )
