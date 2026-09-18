@@ -811,8 +811,12 @@ add_missing_columns <- function(conn, table, fields) {
 upload_once <- function(data_list, db, table, changed_fields) {
     conn <- pool::poolCheckout(db)
     on.exit(pool::poolReturn(conn), add = TRUE)
-    tryCatch(
-        DBI::dbWithTransaction(conn, {
+    # The body is a function so that its early return() leaves the body only.
+    # As a bare code block it returned from upload_once() itself, past
+    # dbWithTransaction()'s commit, and the connection went back to the pool
+    # with its transaction open: every later write on it failed with "Nested
+    # transactions not supported".
+    write_row <- function() {
             existing_cols <- add_missing_columns(conn, table, names(data_list))
 
             # Filter data_list to only include existing columns and changed fields
@@ -864,7 +868,9 @@ upload_once <- function(data_list, db, table, changed_fields) {
             # Execute the query
             DBI::dbExecute(conn, query)
             TRUE
-        }),
+    }
+    tryCatch(
+        DBI::dbWithTransaction(conn, write_row()),
         error = function(e) {
             # A connection that died under us (the database was restarted)
             # goes back to the pool and is handed out again until its next
